@@ -4,7 +4,7 @@ on:
     branches: [i37337-kc]
     paths:
       - '.github/workflows/i37337-kc.yml'
-  workflow_dispatch: {{}}
+  workflow_dispatch: {}
 permissions:
   contents: write
 concurrency:
